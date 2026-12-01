@@ -8,9 +8,13 @@ public class MyGrab : MonoBehaviour
     private bool isSelected;
     private GameObject selectedObj;
     public SelectionTaskMeasure selectionTaskMeasure;
+    [Tooltip("Direct grabbing with the grip. Off by default: the bubble interaction (BubbleGrab) replaces it. Start/Done box touching is not affected.")]
+    public bool enableGrab = false;
 
     void Update()
     {
+        if (!enableGrab) return;
+
         triggerValue = OVRInput.Get(OVRInput.Axis1D.PrimaryHandTrigger, controller);
 
         if (isInCollider)

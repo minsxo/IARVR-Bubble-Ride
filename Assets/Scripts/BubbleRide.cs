@@ -85,7 +85,8 @@ public class BubbleRide : MonoBehaviour
 
     [Header("Editor test mode (keyboard + mouse)")]
     public InputMode inputMode = InputMode.Auto;
-    public KeyCode spawnKey = KeyCode.E;
+    [Tooltip("Stand-in for the right trigger / later blowing: spawns the ride bubble, or traps the T object during a trial.")]
+    public KeyCode blowKey = KeyCode.E;
     public KeyCode popKey = KeyCode.P;
     public KeyCode respawnKey = KeyCode.R;
     [Tooltip("Board the bubble (same as grip).")]
@@ -130,6 +131,7 @@ public class BubbleRide : MonoBehaviour
     LocomotionTechnique owner;
     Collider lastGroundCollider;
     Transform trackingSpace;
+    BubbleGrab grab;
     Vector3 trackingSpaceOriginalLocalPos;
     bool eyeOffsetApplied;
     CapsuleCollider body;
@@ -168,15 +170,24 @@ public class BubbleRide : MonoBehaviour
         {
             input = new KeyboardBubbleInput
             {
-                spawnKey = spawnKey, popKey = popKey, respawnKey = respawnKey, metersPerPixel = metersPerPixel,
+                blowKey = blowKey, popKey = popKey, respawnKey = respawnKey, metersPerPixel = metersPerPixel,
                 boardKey = boardKey, forwardKey = forwardKey, backKey = backKey, leftKey = leftKey, rightKey = rightKey,
                 strokeHandSpeed = keyStrokeHandSpeed, strokeDuration = keyStrokeDuration
             };
         }
         else
         {
-            input = new OvrBubbleInput(loco.leftController, loco.rightController);
+            var ovr = new OvrBubbleInput(loco.leftController, loco.rightController);
+            OVRCameraRig rig = GetComponentInChildren<OVRCameraRig>(true);
+            if (rig != null) ovr.rightHandAnchor = rig.rightControllerAnchor != null ? rig.rightControllerAnchor : rig.rightHandAnchor;
+            input = ovr;
         }
+        if (input is KeyboardBubbleInput kbInput) kbInput.head = hmd;
+
+        // Object-task bubble interaction (replaces grabbing with MyGrab).
+        if (grab == null) grab = GetComponent<BubbleGrab>();
+        if (grab == null) grab = gameObject.AddComponent<BubbleGrab>();
+        grab.Initialize(this, input, selectionTaskMeasure);
         lastGroundY = fallbackGroundY;
         initialized = true;
     }
@@ -192,6 +203,7 @@ public class BubbleRide : MonoBehaviour
 
         input.Update(dt);
         TickPopFx(dt);
+        if (grab != null) grab.Tick(dt);
         if (keyboardMode) { TickKeyboardTurn(dt); TickKeyboardTaskKeys(); }
 
         // B / Y: the game mechanism teleports the player to the respawn point. Drop the bubble so they don't fight.
@@ -199,15 +211,28 @@ public class BubbleRide : MonoBehaviour
         if (respawn)
         {
             if (keyboardMode) transform.position = parkourCounter.currentRespawnPos; // simulate the game mechanism in test mode
+            if (grab != null) grab.ResetState();
             ResetBubble();
             return;
         }
 
-        if (input.PopPressed && (state == State.Spawned || state == State.Boarding || state == State.Riding))
+        // Priority: during a running trial the object bubble gets the blow / A press first;
+        // otherwise they act on the ride bubble.
+        bool popPressed = input.PopPressed;
+        bool blowPressed = input.BlowPressed;
+        if (popPressed && grab != null && grab.HandlePop())
+        {
+            // popped the object bubble; the object stays where it is
+        }
+        else if (popPressed && (state == State.Spawned || state == State.Boarding || state == State.Riding))
         {
             Pop();
         }
-        else if (input.SpawnPressed && (state == State.None || state == State.Spawned))
+        else if (blowPressed && grab != null && grab.HandleBlow())
+        {
+            // trapping / holding an object: do not spawn a ride bubble
+        }
+        else if (blowPressed && (state == State.None || state == State.Spawned))
         {
             SpawnBubble();
         }
@@ -443,6 +468,7 @@ public class BubbleRide : MonoBehaviour
     bool TaskActive()
     {
         // Read-only: freeze pushing while an object-interaction trial runs (object spawned) or its countdown is on.
+        if (grab != null && grab.IsBusy) return true;
         return selectionTaskMeasure != null &&
                (selectionTaskMeasure.objectT != null || selectionTaskMeasure.isCountdown);
     }
@@ -581,32 +607,35 @@ public class BubbleRide : MonoBehaviour
 
     Material MakeMaterial()
     {
-        Material m;
-        if (bubbleMaterial != null)
-        {
-            m = new Material(bubbleMaterial);
-        }
-        else
-        {
-            // Two-sided bubble shader (built-in render pipeline); fall back to simpler transparent shaders.
-            Shader sh = bubbleShader;
-            if (sh == null) sh = Shader.Find("BubbleRide/Bubble");
-            if (sh == null)
-            {
-                Debug.LogWarning("[BubbleRide] Shader 'BubbleRide/Bubble' not found; using a fallback shader.");
-                sh = Shader.Find("Legacy Shaders/Particles/Alpha Blended");
-            }
-            if (sh == null) sh = Shader.Find("Sprites/Default");
-            m = new Material(sh);
-        }
+        Material m = bubbleMaterial != null ? new Material(bubbleMaterial) : CreateBubbleMaterial(bubbleShader);
         SetBubbleColors(m, 1f);
         return m;
     }
 
+    /// <summary>Two-sided bubble material (built-in render pipeline) with fallbacks. Shared with BubbleGrab.</summary>
+    public static Material CreateBubbleMaterial(Shader preferred)
+    {
+        Shader sh = preferred;
+        if (sh == null) sh = Shader.Find("BubbleRide/Bubble");
+        if (sh == null)
+        {
+            Debug.LogWarning("[BubbleRide] Shader 'BubbleRide/Bubble' not found; using a fallback shader.");
+            sh = Shader.Find("Legacy Shaders/Particles/Alpha Blended");
+        }
+        if (sh == null) sh = Shader.Find("Sprites/Default");
+        return new Material(sh);
+    }
+
     void SetBubbleColors(Material m, float fade)
     {
-        Color body = bubbleColor; body.a *= fade;
-        Color rim = bubbleRimColor; rim.a *= fade;
+        ApplyBubbleColors(m, bubbleColor, bubbleRimColor, fade);
+    }
+
+    /// <summary>Sets body/rim colours (alpha scaled by fade) on whichever shader the material uses.</summary>
+    public static void ApplyBubbleColors(Material m, Color bodyColor, Color rimColor, float fade)
+    {
+        Color body = bodyColor; body.a *= fade;
+        Color rim = rimColor; rim.a *= fade;
         if (m.HasProperty("_RimColor"))
         {
             m.SetColor("_Color", body);
@@ -663,6 +692,7 @@ public class BubbleRide : MonoBehaviour
     void OnDisable()
     {
         RestoreTrackingSpace();
+        if (grab != null) grab.ResetState();
         DestroyBubble();
         DestroyFx();
         state = State.None;
@@ -727,15 +757,17 @@ public class BubbleRide : MonoBehaviour
             $"state: {state}   speed: {velocity.magnitude:F1} m/s   ground y: {groundY:F2}\n" +
             $"ground hit: {groundHit}\n" +
             $"nearest initiator: {initiatorText}\n" +
+            (grab != null ? $"object bubble: {grab.CurrentState}   target hovered: {grab.HasTarget}   trial running: {grab.TrialRunning}\n" : "") +
             $"camera y: {CameraHeightText()}   tracking space local y: {(trackingSpace != null ? trackingSpace.localPosition.y.ToString("F2") : "n/a")}\n" +
-            $"{spawnKey}: spawn bubble (right trigger)\n" +
+            $"{blowKey}: blow = right trigger (spawn ride bubble, or trap the T during a trial)\n" +
             $"{boardKey}: board the bubble (grip)\n" +
             $"{forwardKey}/{leftKey}/{backKey}/{rightKey}: one push stroke per press (bubble moves forward/left/back/right)\n" +
             $"{taskStartKey}: start trial (while the start panel shows)   {taskEndKey}: end trial\n" +
             "Right mouse (hold): grip - board, then move the mouse to push\n" +
-            $"{popKey}: pop (A button)   {respawnKey}: respawn (B/Y)\n" +
+            $"{popKey}: pop (A button; pops the object bubble first)   {respawnKey}: respawn (B/Y)\n" +
+            "Virtual right hand (object task): I/K fwd/back  J/L left/right  U/O up/down;  hold Shift: I/K pitch  J/L yaw  U/O roll\n" +
             $"{turnLeftKey}/{turnRightKey}: turn head";
-        GUI.Box(new Rect(10, 10, 820, 230), text, style);
+        GUI.Box(new Rect(10, 10, 940, 290), text, style);
     }
 
     // ------------------------------------------------------------------ coin clearance check
