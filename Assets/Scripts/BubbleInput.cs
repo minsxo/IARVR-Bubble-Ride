@@ -53,6 +53,16 @@ public interface IBubbleInput
     bool TunePagePressed { get; }
     /// <summary>Right thumbstick (x: left/right flick = snap turn, y: ignored by the turn).</summary>
     Vector2 SnapTurnAxis { get; }
+    /// <summary>Right thumbstick click: switches between stroke and hold-to-thrust pushing, pressed this frame.</summary>
+    bool ModeTogglePressed { get; }
+
+    // Per-hand data (hand 0 = left, hand 1 = right) for pushing with one or two hands.
+    /// <summary>Grip of this hand held.</summary>
+    bool GetGrip(int hand);
+    /// <summary>Velocity of this hand in tracking space (m/s, per second).</summary>
+    Vector3 GetHandVelocity(int hand);
+    /// <summary>Position of this hand in tracking space (local).</summary>
+    Vector3 GetHandPosition(int hand);
     /// <summary>Short controller vibration on the hand that is pushing. No-op without controllers.</summary>
     void PulseHaptics(float amplitude, float duration);
 
@@ -105,6 +115,12 @@ public class OvrBubbleInput : IBubbleInput
     public bool PanelTogglePressed => OVRInput.GetDown(OVRInput.Button.Three, left);   // X button
     public bool TunePagePressed => OVRInput.GetDown(OVRInput.Button.PrimaryThumbstick, left);   // click the left stick
     public Vector2 SnapTurnAxis => OVRInput.Get(OVRInput.Axis2D.PrimaryThumbstick, right);
+    public bool ModeTogglePressed => OVRInput.GetDown(OVRInput.Button.PrimaryThumbstick, right);   // click the right stick
+
+    OVRInput.Controller Ctrl(int hand) { return hand == 0 ? left : right; }
+    public bool GetGrip(int hand) { return OVRInput.Get(OVRInput.Button.PrimaryHandTrigger, Ctrl(hand)); }
+    public Vector3 GetHandVelocity(int hand) { return OVRInput.GetLocalControllerVelocity(Ctrl(hand)); }
+    public Vector3 GetHandPosition(int hand) { return OVRInput.GetLocalControllerPosition(Ctrl(hand)); }
 
     OVRInput.Controller activeController;     // hand that is gripping (the faster one if both)
     bool hasLastPos;
@@ -243,7 +259,7 @@ public class KeyboardBubbleInput : IBubbleInput
     public bool BlowPressed => blowSource != null ? blowSource.BlowPressed : Input.GetKeyDown(blowKey);
     public float BlowStrength => blowSource != null ? blowSource.BlowStrength : (Input.GetKey(blowKey) ? 1f : 0f);
     public bool GripDown => Input.GetMouseButtonDown(1) || Input.GetKeyDown(boardKey);
-    public bool GripHeld => Input.GetMouseButton(1) || StrokeActive;
+    public bool GripHeld => GetGrip(1);
     public bool PopPressed => Input.GetKeyDown(popKey);
     public bool RespawnHeld => Input.GetKey(respawnKey);
 #else
@@ -260,12 +276,47 @@ public class KeyboardBubbleInput : IBubbleInput
     public bool PanelTogglePressed => false;
 #if ENABLE_LEGACY_INPUT_MANAGER
     public bool TunePagePressed => Input.GetKeyDown(KeyCode.Slash);
+    /// <summary>Editor test: M switches between stroke and hold-to-thrust.</summary>
+    public bool ModeTogglePressed => Input.GetKeyDown(KeyCode.M);
     /// <summary>Editor test of the right-stick snap turn: Z = left, C = right.</summary>
     public Vector2 SnapTurnAxis => new Vector2(Axis(KeyCode.C, KeyCode.Z), 0f);
 #else
     public bool TunePagePressed => false;
+    public bool ModeTogglePressed => false;
     public Vector2 SnapTurnAxis => Vector2.zero;
 #endif
+
+    // ---- per-hand data for the pushing modes: the keyboard only simulates the right hand (hand 1) ----
+    /// <summary>Set by BubbleRide: in hold-to-thrust mode W/A/S/D held = hand pulled away from the grip start.</summary>
+    public bool holdMode;
+    /// <summary>Hand offset (m) that held W/A/S/D simulate in hold-to-thrust mode.</summary>
+    public float holdKeyOffset = 0.25f;
+    Vector3 mouseOffset = Vector3.zero;
+    Vector3 keyOffset = Vector3.zero;
+
+    bool AnyHoldKey
+    {
+        get
+        {
+#if ENABLE_LEGACY_INPUT_MANAGER
+            return Input.GetKey(forwardKey) || Input.GetKey(backKey) || Input.GetKey(leftKey) || Input.GetKey(rightKey);
+#else
+            return false;
+#endif
+        }
+    }
+
+    public bool GetGrip(int hand)
+    {
+        if (hand != 1) return false;
+#if ENABLE_LEGACY_INPUT_MANAGER
+        return Input.GetMouseButton(1) || StrokeActive || (holdMode && AnyHoldKey);
+#else
+        return false;
+#endif
+    }
+    public Vector3 GetHandVelocity(int hand) { return hand == 1 ? HandVelocity : Vector3.zero; }
+    public Vector3 GetHandPosition(int hand) { return hand == 1 ? mouseOffset + keyOffset : Vector3.zero; }
     public void PulseHaptics(float amplitude, float duration) { }
 
     /// <summary>Editor test of the in-headset tuning: = / - change the first value of the page, . / , the second; / switches page.</summary>
@@ -299,11 +350,32 @@ public class KeyboardBubbleInput : IBubbleInput
             v += new Vector3(dx, 0f, dy) * (metersPerPixel / deltaTime);
         }
 
-        // Each key press starts one stroke (a short half-sine hand movement), like one push of the hand.
-        if (Input.GetKeyDown(forwardKey)) strokeLeft[0] = strokeDuration;
-        if (Input.GetKeyDown(backKey)) strokeLeft[1] = strokeDuration;
-        if (Input.GetKeyDown(leftKey)) strokeLeft[2] = strokeDuration;
-        if (Input.GetKeyDown(rightKey)) strokeLeft[3] = strokeDuration;
+        // Each key press starts one stroke (a short half-sine hand movement), like one push of the hand (stroke mode only).
+        if (!holdMode)
+        {
+            if (Input.GetKeyDown(forwardKey)) strokeLeft[0] = strokeDuration;
+            if (Input.GetKeyDown(backKey)) strokeLeft[1] = strokeDuration;
+            if (Input.GetKeyDown(leftKey)) strokeLeft[2] = strokeDuration;
+            if (Input.GetKeyDown(rightKey)) strokeLeft[3] = strokeDuration;
+        }
+
+        // Simulated hand position (tracking space, relative to where the hand started):
+        // mouse drag while the right button is held, and held W/A/S/D in hold-to-thrust mode (hand pulled away from the push).
+        if (Input.GetMouseButtonDown(1)) mouseOffset = Vector3.zero;
+        if (Input.GetMouseButton(1))
+        {
+            mouseOffset += new Vector3(Input.GetAxisRaw("Mouse X"), 0f, Input.GetAxisRaw("Mouse Y")) * metersPerPixel;
+            mouseOffset = Vector3.ClampMagnitude(mouseOffset, 0.6f);
+        }
+        Vector3 wantKey = Vector3.zero;
+        if (holdMode)
+        {
+            if (Input.GetKey(forwardKey)) wantKey += Vector3.back * holdKeyOffset;     // bubble forward = hand pulled back
+            if (Input.GetKey(backKey)) wantKey += Vector3.forward * holdKeyOffset;
+            if (Input.GetKey(leftKey)) wantKey += Vector3.right * holdKeyOffset;
+            if (Input.GetKey(rightKey)) wantKey += Vector3.left * holdKeyOffset;
+        }
+        keyOffset = Vector3.MoveTowards(keyOffset, wantKey, 2f * deltaTime);   // ramps in, so the grip start sees ~0
 
         // Virtual right hand for the object task.
         float fwd = Axis(handForwardKey, handBackKey);

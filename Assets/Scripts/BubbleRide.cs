@@ -22,6 +22,7 @@ public class BubbleRide : MonoBehaviour
 {
     public enum State { None, Spawned, Boarding, Riding, Landing }
     public enum InputMode { Auto, ForceKeyboard, ForceOVR }
+    public enum PushMode { Stroke, HoldToThrust }
 
     [Header("Bubble")]
     [Tooltip("Diameter of the bubble in meters.")]
@@ -83,6 +84,30 @@ public class BubbleRide : MonoBehaviour
     [Tooltip("Low-pass time constant (s) for the hand velocity.")]
     public float handSmoothing = 0.05f;
 
+    [Header("Push mode (compare in the headset)")]
+    [Tooltip("Stroke: each hand stroke pushes (default). HoldToThrust: while the grip is held, the hand's offset from where the grip started gives continuous thrust. Right thumbstick click switches.")]
+    public PushMode pushMode = PushMode.Stroke;
+    [Tooltip("Both controllers can push; their pushes add up. Off = only the hand with the stronger push counts.")]
+    public bool twoHandPush = false;
+
+    [Header("Hold-to-thrust")]
+    [Tooltip("Thrust acceleration (m/s^2) per meter of hand offset beyond the deadzone.")]
+    public float thrustGain = 20f;
+    [Tooltip("Hand offsets below this (m) give no thrust.")]
+    public float thrustDeadzone = 0.04f;
+    [Tooltip("Offset (m) at which the thrust reaches its maximum.")]
+    public float thrustMaxOffset = 0.3f;
+    [Tooltip("Maximum thrust acceleration (m/s^2).")]
+    public float thrustMaxAccel = 5f;
+
+    [Header("Look-to-steer")]
+    [Tooltip("While the bubble moves, its velocity direction turns toward where you look (horizontal), at this rate in degrees per second. 0 = off. Speed stays the same.")]
+    public float lookSteerDegPerSec = 0f;
+    [Tooltip("No steering while the bubble moves more than this many degrees away from the look direction (e.g. when drifting backward).")]
+    public float steerMaxAngle = 100f;
+    [Tooltip("No steering below this speed (m/s).")]
+    public float steerMinSpeed = 0.3f;
+
     [Header("In-headset tuning (left hand)")]
     [Tooltip("Left thumbstick up/down changes the first value of the current page, left/right the second; click the stick to switch page. Values are logged to the Console / logcat on every change.")]
     public bool enableTuning = true;
@@ -93,7 +118,7 @@ public class BubbleRide : MonoBehaviour
     public float panelFontSize = 16f;
     [Tooltip("Scale of the panel text. Text em height in meters = fontSize * 0.1 * scale.")]
     public float panelScale = 0.01f;
-    public Vector2 panelSizeMeters = new Vector2(0.22f, 0.12f);
+    public Vector2 panelSizeMeters = new Vector2(0.26f, 0.2f);
     [Tooltip("Panel position relative to the left controller anchor.")]
     public Vector3 panelLocalPosition = new Vector3(0f, 0.05f, 0.02f);
     [Tooltip("Tilt (degrees) of the panel toward the user's eyes.")]
@@ -167,11 +192,21 @@ public class BubbleRide : MonoBehaviour
     {
         public string name; public Func<float> get; public Action<float> set;
         public float step, min, max; public string format;
+        public string[] labels;   // optional names for discrete values (0, 1, ...)
+        public string Show() { return labels != null ? labels[Mathf.Clamp(Mathf.RoundToInt(get()), 0, labels.Length - 1)] : get().ToString(format); }
     }
     readonly List<TuneParam> tuneParams = new List<TuneParam>();
     float panelUpdateTimer;
     float tuneRepeatTimer;
-    bool pushActive;
+    bool pushActive;       // any hand is pushing / thrusting
+    class HandPush
+    {
+        public bool hadGrip, active;
+        public Vector3 gripStart, filtered, accel;
+        public float speed, offset;
+        public void Reset() { hadGrip = false; active = false; filtered = Vector3.zero; accel = Vector3.zero; speed = 0f; offset = 0f; }
+    }
+    readonly HandPush[] hands = { new HandPush(), new HandPush() };   // 0 = left, 1 = right
     float pushLogTimer;
     float lastHapticTime = -10f;
     Vector3 trackingSpaceOriginalLocalPos;
@@ -189,7 +224,6 @@ public class BubbleRide : MonoBehaviour
     float bobTime;
 
     // motion state
-    Vector3 handFiltered;
     float yVel;
     float boardT;
     Vector3 boardStart;
@@ -249,7 +283,8 @@ public class BubbleRide : MonoBehaviour
                 ? (panelRig.leftControllerAnchor != null ? panelRig.leftControllerAnchor : panelRig.leftHandAnchor)
                 : null;
             if (leftAnchor != null)
-                panel = BubbleDebugPanel.Create(leftAnchor, panelLocalPosition, panelTiltDegrees, panelFontSize, panelScale, panelSizeMeters);
+                panel = BubbleDebugPanel.Create(leftAnchor, panelLocalPosition, panelTiltDegrees, panelFontSize, panelScale,
+                    new Vector2(Mathf.Max(panelSizeMeters.x, 0.26f), Mathf.Max(panelSizeMeters.y, 0.2f)));
             else
                 Debug.LogWarning("[BubbleRide] No left controller anchor found; tuning panel not created.");
         }
@@ -268,6 +303,7 @@ public class BubbleRide : MonoBehaviour
 
         input.Update(dt);
         TickPopFx(dt);
+        if (input is KeyboardBubbleInput kbHold) kbHold.holdMode = pushMode == PushMode.HoldToThrust;
         if (grab != null) grab.Tick(dt);
         TickTuning(dt);
         if (turn != null) turn.Tick(dt);
@@ -354,7 +390,7 @@ public class BubbleRide : MonoBehaviour
         boardTarget = new Vector3(bubbleAnchor.x - headOffset.x, bubbleAnchor.y, bubbleAnchor.z - headOffset.z);
         boardT = 0f;
         velocity = Vector3.zero;
-        handFiltered = Vector3.zero;
+        ResetHands();
         yVel = 0f;
         state = State.Boarding;
     }
@@ -372,7 +408,7 @@ public class BubbleRide : MonoBehaviour
         StartPopFx();
         DestroyBubble();
         velocity = Vector3.zero;
-        handFiltered = Vector3.zero;
+        ResetHands();
         yVel = 0f;
         // Lands on the spot: x/z stay, height eases down.
         state = State.Landing;
@@ -383,7 +419,7 @@ public class BubbleRide : MonoBehaviour
         DestroyBubble();
         DestroyFx();
         velocity = Vector3.zero;
-        handFiltered = Vector3.zero;
+        ResetHands();
         yVel = 0f;
         state = State.None;
     }
@@ -392,46 +428,113 @@ public class BubbleRide : MonoBehaviour
 
     void TickRiding(float dt)
     {
-        // --- push ---
-        bool gripHeld = input.GripHeld;
-        // HandVelocity is in TRACKING space, in meters per SECOND. Rotate it into world space with the tracking space.
+        // --- push (per hand; one or two hands; stroke or hold-to-thrust) ---
+        // Hand velocity / position come in TRACKING space (m/s per second, meters): rotate them into world space with it.
         Transform space = trackingSpace != null ? trackingSpace : transform;
-        Vector3 handWorld = space.TransformDirection(input.HandVelocity);
-        handWorld.y = 0f;
+        bool allowed = !TaskActive();
+        bool holdToThrust = pushMode == PushMode.HoldToThrust;
         float a = 1f - Mathf.Exp(-dt / Mathf.Max(0.0001f, handSmoothing));
-        handFiltered = gripHeld ? Vector3.Lerp(handFiltered, handWorld, a) : Vector3.zero;
 
-        float handSpeed = handFiltered.magnitude;
-        rawHandSpeed = input.HandVelocity.magnitude;
+        rawHandSpeed = 0f;
+        for (int h = 0; h < 2; h++)
+            if (input.GetGrip(h)) rawHandSpeed = Mathf.Max(rawHandSpeed, input.GetHandVelocity(h).magnitude);
         derivedHandSpeed = input.HandSpeedDerived;
-        worldHandSpeed = handSpeed;
 
-        // A push starts above pushStartSpeed and lasts until the hand is slower than handDeadzone.
-        bool allowed = gripHeld && !TaskActive();
-        if (!allowed) pushActive = false;
-        else if (!pushActive && handSpeed > Mathf.Max(pushStartSpeed, handDeadzone)) { pushActive = true; OnPushStarted(handSpeed); }
-        else if (pushActive && handSpeed <= handDeadzone) pushActive = false;
-
-        if (pushActive)
+        pushActive = false;
+        Vector3 sumAccel = Vector3.zero, bestAccel = Vector3.zero;
+        float bestMag = -1f;
+        int bestHand = -1;
+        for (int h = 0; h < 2; h++)
         {
-            // Momentum blending: the push is an acceleration in the direction opposite to the hand that is ADDED to the
-            // current velocity, so a sideways push bends the path instead of replacing the direction. The hand slowing
-            // down at the end of a stroke never brakes the bubble. The speed is capped below (direction is kept).
-            Vector3 dir = -handFiltered / Mathf.Max(handSpeed, 1e-4f);
-            float accel = Mathf.Min((handSpeed - handDeadzone) * pushGain, acceleration);
-            velocity += dir * (accel * dt);
+            HandPush hp = hands[h];
+            if (!input.GetGrip(h) || !allowed) { hp.Reset(); continue; }
 
-            if (logPushes)
+            Vector3 handPos = input.GetHandPosition(h);
+            if (!hp.hadGrip)
             {
-                pushLogTimer -= dt;
-                if (pushLogTimer <= 0f)
+                // Grip just started (or the task just ended): this is the reference point for hold-to-thrust.
+                hp.hadGrip = true;
+                hp.gripStart = handPos;
+                hp.filtered = Vector3.zero;
+            }
+
+            Vector3 accel = Vector3.zero;
+            if (!holdToThrust)
+            {
+                // Stroke: a push starts above pushStartSpeed and lasts until the hand is slower than handDeadzone.
+                Vector3 hv = space.TransformDirection(input.GetHandVelocity(h));
+                hv.y = 0f;
+                hp.filtered = Vector3.Lerp(hp.filtered, hv, a);
+                float sp = hp.filtered.magnitude;
+                hp.speed = sp;
+                hp.offset = 0f;
+                if (!hp.active && sp > Mathf.Max(pushStartSpeed, handDeadzone)) { hp.active = true; OnPushStarted(); }
+                else if (hp.active && sp <= handDeadzone) hp.active = false;
+                if (hp.active)
                 {
-                    pushLogTimer = 0.5f;
+                    // Opposite to the hand; ADDED to the velocity (momentum blending), capped by 'acceleration'.
+                    Vector3 dir = -hp.filtered / Mathf.Max(sp, 1e-4f);
+                    accel = dir * Mathf.Min((sp - handDeadzone) * pushGain, acceleration);
+                }
+            }
+            else
+            {
+                // Hold-to-thrust: offset of the hand from the grip start gives thrust opposite to the offset.
+                Vector3 d = space.TransformDirection(handPos - hp.gripStart);
+                d.y = 0f;
+                float mag = d.magnitude;
+                hp.offset = mag;
+                hp.speed = 0f;
+                float eff = Mathf.Clamp(mag - thrustDeadzone, 0f, Mathf.Max(0.01f, thrustMaxOffset - thrustDeadzone));
+                bool nowActive = eff > 0f;
+                if (nowActive && !hp.active) OnPushStarted();
+                hp.active = nowActive;
+                if (nowActive) accel = (-d / mag) * Mathf.Min(eff * thrustGain, thrustMaxAccel);
+            }
+
+            hp.accel = accel;
+            if (hp.active) pushActive = true;
+            sumAccel += accel;
+            if (accel.magnitude > bestMag) { bestMag = accel.magnitude; bestAccel = accel; bestHand = h; }
+        }
+        worldHandSpeed = bestHand >= 0 ? hands[bestHand].speed : 0f;
+
+        // Two hands: both pushes add up. One hand: only the stronger push counts.
+        Vector3 pushAccel = twoHandPush ? sumAccel : bestAccel;
+        velocity += pushAccel * dt;
+
+        if (logPushes && pushActive)
+        {
+            pushLogTimer -= dt;
+            if (pushLogTimer <= 0f)
+            {
+                pushLogTimer = 0.5f;
+                if (holdToThrust)
+                    Debug.Log($"[BubbleRide] thrust: hand offset L {hands[0].offset:F2} / R {hands[1].offset:F2} m (deadzone {thrustDeadzone:F2}, max {thrustMaxOffset:F2}) " +
+                              $"-> accel {pushAccel.magnitude:F1} m/s^2 | bubble {velocity.magnitude:F1} m/s | hands {(twoHandPush ? "two" : "one")}");
+                else
                     Debug.Log($"[BubbleRide] push: raw hand {rawHandSpeed:F2} m/s (OVR velocity, tracking space) | derived {derivedHandSpeed:F2} m/s (position delta) | " +
-                              $"filtered world {handSpeed:F2} m/s -> accel {accel:F1} m/s^2 | bubble {velocity.magnitude:F1} m/s");
+                              $"filtered world {worldHandSpeed:F2} m/s -> accel {pushAccel.magnitude:F1} m/s^2 | bubble {velocity.magnitude:F1} m/s | hands {(twoHandPush ? "two" : "one")}");
+            }
+        }
+
+        // Look-to-steer: turn the velocity direction toward the horizontal head direction. The speed stays the same.
+        if (lookSteerDegPerSec > 0f)
+        {
+            Vector3 flat = new Vector3(velocity.x, 0f, velocity.z);
+            float spd = flat.magnitude;
+            if (spd > steerMinSpeed)
+            {
+                Vector3 look = Vector3.ProjectOnPlane(hmd.forward, Vector3.up);
+                if (look.sqrMagnitude > 1e-4f)
+                {
+                    look.Normalize();
+                    if (Vector3.Angle(flat, look) <= steerMaxAngle)
+                        velocity = Vector3.RotateTowards(flat, look * spd, lookSteerDegPerSec * Mathf.Deg2Rad * dt, 0f);
                 }
             }
         }
+
         velocity *= Mathf.Exp(-damping * dt);   // soft glide, always on
         velocity.y = 0f;
         velocity = Vector3.ClampMagnitude(velocity, maxSpeed);
@@ -450,7 +553,13 @@ public class BubbleRide : MonoBehaviour
         transform.position = pos;
     }
 
-    void OnPushStarted(float handSpeed)
+    void ResetHands()
+    {
+        for (int i = 0; i < hands.Length; i++) hands[i].Reset();
+        pushActive = false;
+    }
+
+    void OnPushStarted()
     {
         pushLogTimer = 0f;
         if (Time.unscaledTime - lastHapticTime > 0.15f)
@@ -478,9 +587,18 @@ public class BubbleRide : MonoBehaviour
         tuneParams.Add(new TuneParam { name = "acceleration", get = () => acceleration, set = v => acceleration = v, step = 1f, min = 1f, max = 60f, format = "F1" });
         tuneParams.Add(new TuneParam { name = "maxSpeed", get = () => maxSpeed, set = v => maxSpeed = v, step = 0.5f, min = 1f, max = 15f, format = "F1" });
         tuneParams.Add(new TuneParam { name = "snapTurn deg", get = () => turn.snapTurnDegrees, set = v => turn.snapTurnDegrees = v, step = 5f, min = 5f, max = 90f, format = "F0" });
-        tuneParams.Add(new TuneParam { name = "turn fade strength", get = () => turn.fadeStrength, set = v => turn.fadeStrength = v, step = 0.1f, min = 0f, max = 1f, format = "F1" });
-        tuneParams.Add(new TuneParam { name = "turn fade sec", get = () => turn.fadeSeconds, set = v => turn.fadeSeconds = v, step = 0.05f, min = 0.05f, max = 1f, format = "F2" });
+        tuneParams.Add(new TuneParam { name = "turn fade str", get = () => turn.fadeStrength, set = v => turn.fadeStrength = v, step = 0.1f, min = 0f, max = 1f, format = "F1" });
+        tuneParams.Add(new TuneParam { name = "turn fade s", get = () => turn.fadeSeconds, set = v => turn.fadeSeconds = v, step = 0.05f, min = 0.05f, max = 1f, format = "F2" });
         tuneParams.Add(new TuneParam { name = "pushStartSpeed", get = () => pushStartSpeed, set = v => pushStartSpeed = v, step = 0.05f, min = 0.03f, max = 1f, format = "F2" });
+        // push modes (also: click the right stick to switch stroke <-> hold)
+        tuneParams.Add(new TuneParam { name = "push mode", get = () => (float)(int)pushMode, set = v => pushMode = (PushMode)Mathf.RoundToInt(v), step = 1f, min = 0f, max = 1f, format = "F0", labels = new[] { "stroke", "hold-to-thrust" } });
+        tuneParams.Add(new TuneParam { name = "two hands", get = () => twoHandPush ? 1f : 0f, set = v => twoHandPush = v > 0.5f, step = 1f, min = 0f, max = 1f, format = "F0", labels = new[] { "off", "on" } });
+        tuneParams.Add(new TuneParam { name = "steer deg/s", get = () => lookSteerDegPerSec, set = v => lookSteerDegPerSec = v, step = 5f, min = 0f, max = 120f, format = "F0" });
+        tuneParams.Add(new TuneParam { name = "steer max angle", get = () => steerMaxAngle, set = v => steerMaxAngle = v, step = 10f, min = 30f, max = 180f, format = "F0" });
+        tuneParams.Add(new TuneParam { name = "thrustGain", get = () => thrustGain, set = v => thrustGain = v, step = 2f, min = 1f, max = 100f, format = "F0" });
+        tuneParams.Add(new TuneParam { name = "thrust max accel", get = () => thrustMaxAccel, set = v => thrustMaxAccel = v, step = 1f, min = 1f, max = 20f, format = "F1" });
+        tuneParams.Add(new TuneParam { name = "thrust deadzone m", get = () => thrustDeadzone, set = v => thrustDeadzone = v, step = 0.01f, min = 0f, max = 0.2f, format = "F2" });
+        tuneParams.Add(new TuneParam { name = "thrust max offset m", get = () => thrustMaxOffset, set = v => thrustMaxOffset = v, step = 0.05f, min = 0.1f, max = 0.6f, format = "F2" });
         tunePage = Mathf.Clamp(tunePage, 0, TunePageCount - 1);
     }
 
@@ -492,6 +610,13 @@ public class BubbleRide : MonoBehaviour
     void TickTuning(float dt)
     {
         if (input.PanelTogglePressed && panel != null) panel.Visible = !panel.Visible;
+        if (input.ModeTogglePressed)
+        {
+            pushMode = pushMode == PushMode.Stroke ? PushMode.HoldToThrust : PushMode.Stroke;
+            ResetHands();
+            input.PulseHaptics(hapticAmplitude, hapticDuration * 2f);
+            LogTuning("mode switched");
+        }
         if (tuneParams.Count < 2) return;
         if (input.TunePagePressed)
         {
@@ -516,8 +641,10 @@ public class BubbleRide : MonoBehaviour
 
     void LogTuning(string why)
     {
-        Debug.Log($"[BubbleRide] {why}: pushGain={pushGain:F2} damping={damping:F2} acceleration={acceleration:F1} " +
+        Debug.Log($"[BubbleRide] {why}: pushMode={pushMode} twoHandPush={twoHandPush} lookSteerDegPerSec={lookSteerDegPerSec:F0} steerMaxAngle={steerMaxAngle:F0} | " +
+                  $"pushGain={pushGain:F2} damping={damping:F2} acceleration={acceleration:F1} " +
                   $"maxSpeed={maxSpeed:F1} handDeadzone={handDeadzone:F3} pushStartSpeed={pushStartSpeed:F2} " +
+                  $"| thrustGain={thrustGain:F0} thrustMaxAccel={thrustMaxAccel:F1} thrustDeadzone={thrustDeadzone:F2} thrustMaxOffset={thrustMaxOffset:F2} " +
                   (turn != null ? $"| BubbleTurnComfort: snapTurnDegrees={turn.snapTurnDegrees:F0} fadeStrength={turn.fadeStrength:F1} fadeSeconds={turn.fadeSeconds:F2} " : "") +
                   "(copy into the Inspector)");
     }
@@ -527,8 +654,8 @@ public class BubbleRide : MonoBehaviour
         if (tuneParams.Count < 2) return "";
         TuneParam ud = TuneUpDown, lr = TuneLeftRight;
         return $"page {tunePage + 1}/{TunePageCount} (click left stick)\n" +
-               $"stick up/down  {ud.name}: {ud.get().ToString(ud.format)}\n" +
-               $"stick left/right  {lr.name}: {lr.get().ToString(lr.format)}\n";
+               $"up/down {ud.name}: {ud.Show()}\n" +
+               $"left/right {lr.name}: {lr.Show()}\n";
     }
 
     void UpdatePanel()
@@ -537,11 +664,14 @@ public class BubbleRide : MonoBehaviour
         panelUpdateTimer -= Time.unscaledDeltaTime;
         if (panelUpdateTimer > 0f) return;
         panelUpdateTimer = 0.1f;
+        bool hold = pushMode == PushMode.HoldToThrust;
         panel.SetText(
-            $"state: {state}{(pushActive ? "  PUSH" : "")}\n" +
-            $"hand raw {rawHandSpeed:F2}  derived {derivedHandSpeed:F2} m/s\n" +
-            $"bubble {velocity.magnitude:F1} m/s (max {maxSpeed:F1})  accel cap {acceleration:F1}\n" +
-            $"pushGain {pushGain:F2}  damping {damping:F2}\n" +
+            $"MODE: {(hold ? "HOLD-TO-THRUST" : "STROKE")} (click right stick)\n" +
+            $"hands: {(twoHandPush ? "two (add up)" : "one (stronger)")}   steer {lookSteerDegPerSec:F0} deg/s\n" +
+            (hold ? $"hand offset L {hands[0].offset:F2}  R {hands[1].offset:F2} m\n"
+                  : $"hand raw {rawHandSpeed:F2}  derived {derivedHandSpeed:F2} m/s\n") +
+            $"{state}{(pushActive ? " PUSH" : "")}  bubble {velocity.magnitude:F1}/{maxSpeed:F1} m/s\n" +
+            $"pushGain {pushGain:F2}  damping {damping:F2}  accel {acceleration:F1}\n" +
             TunePageText() +
             "X: hide panel");
     }
@@ -955,12 +1085,12 @@ public class BubbleRide : MonoBehaviour
             $"state: {state}   speed: {velocity.magnitude:F1} m/s   ground y: {groundY:F2}\n" +
             $"ground hit: {groundHit}\n" +
             $"nearest initiator: {initiatorText}\n" +
-            $"bubble {velocity.magnitude:F1} m/s   tuning: {(tuneParams.Count >= 2 ? $"{TuneUpDown.name} {TuneUpDown.get():0.##} (= / -),  {TuneLeftRight.name} {TuneLeftRight.get():0.##} (. / ,),  / = next page" : "")}\n" +
+            $"mode {pushMode} (M)  two hands {twoHandPush}  steer {lookSteerDegPerSec:F0} deg/s   bubble {velocity.magnitude:F1} m/s   tuning: {(tuneParams.Count >= 2 ? $"{TuneUpDown.name} {TuneUpDown.Show()} (= / -),  {TuneLeftRight.name} {TuneLeftRight.Show()} (. / ,),  / = next page" : "")}\n" +
             (grab != null ? $"object bubble: {grab.CurrentState}   target hovered: {grab.HasTarget}   trial running: {grab.TrialRunning}\n" : "") +
             $"camera y: {CameraHeightText()}   tracking space local y: {(trackingSpace != null ? trackingSpace.localPosition.y.ToString("F2") : "n/a")}\n" +
             $"{blowKey}: blow = right trigger (spawn ride bubble, or trap the T during a trial)\n" +
             $"{boardKey}: board the bubble (grip)\n" +
-            $"{forwardKey}/{leftKey}/{backKey}/{rightKey}: one push stroke per press (bubble moves forward/left/back/right)\n" +
+            $"{forwardKey}/{leftKey}/{backKey}/{rightKey}: one push stroke per press (bubble moves forward/left/back/right); in hold mode (M): held = thrust\n" +
             $"{taskStartKey}: start trial (while the start panel shows)   {taskEndKey}: end trial\n" +
             "Right mouse (hold): grip - board, then move the mouse to push\n" +
             $"{popKey}: pop (A button; pops the object bubble first)   {respawnKey}: respawn (B/Y)\n" +
