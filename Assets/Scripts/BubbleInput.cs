@@ -40,8 +40,21 @@ public interface IBubbleInput
     bool PopPressed { get; }
     /// <summary>B or Y held: the game mechanism respawns the player.</summary>
     bool RespawnHeld { get; }
-    /// <summary>Velocity of the gripping hand in tracking space (m/s). Zero if no grip is held.</summary>
+    /// <summary>Velocity of the gripping hand in tracking space (m/s, per SECOND). Zero if no grip is held.</summary>
     Vector3 HandVelocity { get; }
+    /// <summary>Same hand speed (m/s) computed independently from position change per frame; used to cross-check HandVelocity.</summary>
+    float HandSpeedDerived { get; }
+
+    /// <summary>Left thumbstick (x: left/right, y: down/up) for in-headset tuning.</summary>
+    Vector2 TuneAxis { get; }
+    /// <summary>Button that shows/hides the debug panel (left X button), pressed this frame.</summary>
+    bool PanelTogglePressed { get; }
+    /// <summary>Button that switches to the next tuning page (left thumbstick click), pressed this frame.</summary>
+    bool TunePagePressed { get; }
+    /// <summary>Right thumbstick (x: left/right flick = snap turn, y: ignored by the turn).</summary>
+    Vector2 SnapTurnAxis { get; }
+    /// <summary>Short controller vibration on the hand that is pushing. No-op without controllers.</summary>
+    void PulseHaptics(float amplitude, float duration);
 
     /// <summary>World pose of the right hand / controller (the pointer origin). False if unavailable.</summary>
     bool RightHandTracked { get; }
@@ -87,6 +100,24 @@ public class OvrBubbleInput : IBubbleInput
     public bool RespawnHeld => OVRInput.Get(OVRInput.Button.Two) || OVRInput.Get(OVRInput.Button.Four);
 
     public Vector3 HandVelocity { get; private set; }
+    public float HandSpeedDerived { get; private set; }
+    public Vector2 TuneAxis => OVRInput.Get(OVRInput.Axis2D.PrimaryThumbstick, left);
+    public bool PanelTogglePressed => OVRInput.GetDown(OVRInput.Button.Three, left);   // X button
+    public bool TunePagePressed => OVRInput.GetDown(OVRInput.Button.PrimaryThumbstick, left);   // click the left stick
+    public Vector2 SnapTurnAxis => OVRInput.Get(OVRInput.Axis2D.PrimaryThumbstick, right);
+
+    OVRInput.Controller activeController;     // hand that is gripping (the faster one if both)
+    bool hasLastPos;
+    Vector3 lastPos;
+    OVRInput.Controller hapticController;
+    float hapticEnd = -1f;
+
+    public void PulseHaptics(float amplitude, float duration)
+    {
+        hapticController = activeController != OVRInput.Controller.None ? activeController : right;
+        OVRInput.SetControllerVibration(1f, Mathf.Clamp01(amplitude), hapticController);
+        hapticEnd = Time.unscaledTime + Mathf.Max(0.01f, duration);
+    }
 
     public bool RightHandTracked => rightHandAnchor != null;
     public Vector3 RightHandPosition => rightHandAnchor != null ? rightHandAnchor.position : Vector3.zero;
@@ -96,20 +127,43 @@ public class OvrBubbleInput : IBubbleInput
     {
         if (blowSource != null) blowSource.Update(deltaTime);
 
+        if (hapticEnd > 0f && Time.unscaledTime >= hapticEnd)
+        {
+            OVRInput.SetControllerVibration(0f, 0f, hapticController);
+            hapticEnd = -1f;
+        }
+
         // If both grips are held, use the faster hand.
         Vector3 best = Vector3.zero;
         float bestSqr = -1f;
+        OVRInput.Controller bestController = OVRInput.Controller.None;
         if (OVRInput.Get(OVRInput.Button.PrimaryHandTrigger, left))
         {
             Vector3 v = OVRInput.GetLocalControllerVelocity(left);
-            best = v; bestSqr = v.sqrMagnitude;
+            best = v; bestSqr = v.sqrMagnitude; bestController = left;
         }
         if (OVRInput.Get(OVRInput.Button.PrimaryHandTrigger, right))
         {
             Vector3 v = OVRInput.GetLocalControllerVelocity(right);
-            if (v.sqrMagnitude > bestSqr) best = v;
+            if (v.sqrMagnitude > bestSqr) { best = v; bestController = right; }
         }
         HandVelocity = best;
+
+        // Independent cross-check: speed from the position change between frames (tracking space, per second).
+        if (bestController != OVRInput.Controller.None)
+        {
+            Vector3 p = OVRInput.GetLocalControllerPosition(bestController);
+            HandSpeedDerived = hasLastPos && activeController == bestController && deltaTime > 0f
+                ? (p - lastPos).magnitude / deltaTime : 0f;
+            lastPos = p;
+            hasLastPos = true;
+            activeController = bestController;
+        }
+        else
+        {
+            hasLastPos = false;
+            HandSpeedDerived = 0f;
+        }
     }
 }
 
@@ -202,6 +256,30 @@ public class KeyboardBubbleInput : IBubbleInput
 #endif
 
     public Vector3 HandVelocity { get; private set; }
+    public float HandSpeedDerived => HandVelocity.magnitude;
+    public bool PanelTogglePressed => false;
+#if ENABLE_LEGACY_INPUT_MANAGER
+    public bool TunePagePressed => Input.GetKeyDown(KeyCode.Slash);
+    /// <summary>Editor test of the right-stick snap turn: Z = left, C = right.</summary>
+    public Vector2 SnapTurnAxis => new Vector2(Axis(KeyCode.C, KeyCode.Z), 0f);
+#else
+    public bool TunePagePressed => false;
+    public Vector2 SnapTurnAxis => Vector2.zero;
+#endif
+    public void PulseHaptics(float amplitude, float duration) { }
+
+    /// <summary>Editor test of the in-headset tuning: = / - change the first value of the page, . / , the second; / switches page.</summary>
+    public Vector2 TuneAxis
+    {
+        get
+        {
+#if ENABLE_LEGACY_INPUT_MANAGER
+            return new Vector2(Axis(KeyCode.Period, KeyCode.Comma), Axis(KeyCode.Equals, KeyCode.Minus));
+#else
+            return Vector2.zero;
+#endif
+        }
+    }
 
     public bool RightHandTracked => head != null;
     public Vector3 RightHandPosition => handPos;

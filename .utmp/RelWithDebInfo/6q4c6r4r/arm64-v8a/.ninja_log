@@ -1,0 +1,10 @@
+# ninja log v5
+1	1414	1796164855521418206	GameActivity/CMakeFiles/game.dir/UGADebug.cpp.o	9a7fe09bc2ca4b4f
+2	1464	1796164855582481696	GameActivity/CMakeFiles/game.dir/UGAEntry.cpp.o	814ed3f0c5161af
+5	1465	1796164855584069644	GameActivity/CMakeFiles/game.dir/UGAInputKeyEvent.cpp.o	5b4f29d0d010ac84
+1	1478	1796164855595938793	GameActivity/CMakeFiles/game.dir/UGAConfiguration.cpp.o	be2ef71900a7a966
+5	1493	1796164855613986814	GameActivity/CMakeFiles/game.dir/UGAInputMotionEvent.cpp.o	8746360c02a94337
+8	1524	1796164855640568794	GameActivity/CMakeFiles/game.dir/UGASoftKeyboard.cpp.o	8ea95536f774bca6
+3	1752	1796164855871039608	GameActivity/CMakeFiles/game.dir/UGAInput.cpp.o	d4bb74d2d3ab4806
+0	1825	1796164855940332259	GameActivity/CMakeFiles/game.dir/UGAApplication.cpp.o	bf2dc92f99b63c47
+1826	1900	1796164856016663799	/Users/minseo/VR-locomotion-parkour/Library/Bee/Android/Prj/IL2CPP/Gradle/unityLibrary/build/intermediates/cxx/RelWithDebInfo/6q4c6r4r/obj/arm64-v8a/libgame.so	8aa24d1b6a4fc9fc
