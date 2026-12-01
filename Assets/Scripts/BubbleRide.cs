@@ -99,6 +99,10 @@ public class BubbleRide : MonoBehaviour
     public float keyStrokeHandSpeed = 1.5f;
     [Tooltip("Duration (s) of one key stroke.")]
     public float keyStrokeDuration = 0.3f;
+    [Tooltip("Keyboard test mode: start a trial (calls SelectionTaskMeasure.StartOneTask) while the start panel is shown.")]
+    public KeyCode taskStartKey = KeyCode.T;
+    [Tooltip("Keyboard test mode: end the running trial (calls SelectionTaskMeasure.EndOneTask).")]
+    public KeyCode taskEndKey = KeyCode.G;
     public KeyCode turnLeftKey = KeyCode.LeftArrow;
     public KeyCode turnRightKey = KeyCode.RightArrow;
     [Tooltip("Meters of simulated hand travel per mouse pixel.")]
@@ -188,7 +192,7 @@ public class BubbleRide : MonoBehaviour
 
         input.Update(dt);
         TickPopFx(dt);
-        if (keyboardMode) TickKeyboardTurn(dt);
+        if (keyboardMode) { TickKeyboardTurn(dt); TickKeyboardTaskKeys(); }
 
         // B / Y: the game mechanism teleports the player to the respawn point. Drop the bubble so they don't fight.
         bool respawn = parkourCounter != null && parkourCounter.parkourStart && input.RespawnHeld;
@@ -450,6 +454,36 @@ public class BubbleRide : MonoBehaviour
         return d.magnitude;
     }
 
+    /// <summary>
+    /// Keyboard test mode has no hand colliders, so the two MyGrab triggers are simulated here with the same calls MyGrab makes:
+    /// TaskStart box -> StartOneTask(), Done box -> EndOneTask(). Only public members of SelectionTaskMeasure are used.
+    /// </summary>
+    void TickKeyboardTaskKeys()
+    {
+#if ENABLE_LEGACY_INPUT_MANAGER
+        if (selectionTaskMeasure == null) return;
+        if (Input.GetKeyDown(taskStartKey))
+        {
+            bool panelUp = selectionTaskMeasure.taskStartPanel != null && selectionTaskMeasure.taskStartPanel.activeInHierarchy;
+            if (panelUp && !selectionTaskMeasure.isCountdown && selectionTaskMeasure.objectT == null)
+            {
+                selectionTaskMeasure.isTaskStart = true;
+                selectionTaskMeasure.StartOneTask();
+            }
+            else Debug.Log("[BubbleRide] T ignored: the start panel is not shown, a countdown is running, or a trial is already active.");
+        }
+        if (Input.GetKeyDown(taskEndKey))
+        {
+            if (selectionTaskMeasure.objectT != null)
+            {
+                selectionTaskMeasure.isTaskStart = false;
+                selectionTaskMeasure.EndOneTask();
+            }
+            else Debug.Log("[BubbleRide] G ignored: no trial is running.");
+        }
+#endif
+    }
+
     void TickKeyboardTurn(float dt)
     {
 #if ENABLE_LEGACY_INPUT_MANAGER
@@ -636,6 +670,45 @@ public class BubbleRide : MonoBehaviour
 
     // ------------------------------------------------------------------ editor test HUD
 
+    GameObject[] initiatorCache = new GameObject[0];
+    float initiatorCacheTime = -10f;
+    string initiatorText = "no active initiator";
+
+    void UpdateInitiatorText()
+    {
+        if (Time.unscaledTime - initiatorCacheTime > 0.25f)
+        {
+            initiatorCacheTime = Time.unscaledTime;
+            initiatorCache = GameObject.FindGameObjectsWithTag("objectInteractionTask"); // active objects only
+        }
+        Collider best = null;
+        float bestDist = float.PositiveInfinity;
+        Vector3 rig = transform.position;
+        foreach (GameObject go in initiatorCache)
+        {
+            if (go == null || !go.activeInHierarchy) continue;
+            Collider c = go.GetComponent<Collider>();
+            if (c == null) continue;
+            Vector3 d = go.transform.position - rig;
+            d.y = 0f;
+            if (d.magnitude < bestDist) { bestDist = d.magnitude; best = c; }
+        }
+        if (best == null) { initiatorText = "no active initiator"; return; }
+
+        bool inside = false;
+        float reach = 0f;
+        if (best is CapsuleCollider cc)
+            reach = cc.radius * Mathf.Max(Mathf.Abs(cc.transform.lossyScale.x), Mathf.Abs(cc.transform.lossyScale.z));
+        if (body != null)
+        {
+            inside = Physics.ComputePenetration(body, body.transform.position, body.transform.rotation,
+                                                best, best.transform.position, best.transform.rotation,
+                                                out _, out _);
+        }
+        initiatorText = $"{best.name}  {bestDist:F1} m away (trigger radius {reach:F1} m + player {(body != null ? body.radius : 0f):F1} m)  " +
+                        (inside ? "INSIDE trigger" : "outside");
+    }
+
     string CameraHeightText()
     {
         Camera cam = Camera.main;
@@ -647,19 +720,22 @@ public class BubbleRide : MonoBehaviour
     void OnGUI()
     {
         if (!keyboardMode || !showKeyboardHud) return;
+        UpdateInitiatorText();
         var style = new GUIStyle(GUI.skin.box) { alignment = TextAnchor.UpperLeft, fontSize = 13 };
         string text =
             "BUBBLE RIDE (editor test mode)\n" +
             $"state: {state}   speed: {velocity.magnitude:F1} m/s   ground y: {groundY:F2}\n" +
             $"ground hit: {groundHit}\n" +
+            $"nearest initiator: {initiatorText}\n" +
             $"camera y: {CameraHeightText()}   tracking space local y: {(trackingSpace != null ? trackingSpace.localPosition.y.ToString("F2") : "n/a")}\n" +
             $"{spawnKey}: spawn bubble (right trigger)\n" +
             $"{boardKey}: board the bubble (grip)\n" +
             $"{forwardKey}/{leftKey}/{backKey}/{rightKey}: one push stroke per press (bubble moves forward/left/back/right)\n" +
+            $"{taskStartKey}: start trial (while the start panel shows)   {taskEndKey}: end trial\n" +
             "Right mouse (hold): grip - board, then move the mouse to push\n" +
             $"{popKey}: pop (A button)   {respawnKey}: respawn (B/Y)\n" +
             $"{turnLeftKey}/{turnRightKey}: turn head";
-        GUI.Box(new Rect(10, 10, 760, 190), text, style);
+        GUI.Box(new Rect(10, 10, 820, 230), text, style);
     }
 
     // ------------------------------------------------------------------ coin clearance check
