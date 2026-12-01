@@ -5,13 +5,9 @@ public class LocomotionTechnique : MonoBehaviour
     // Please implement your locomotion technique in this script. 
     public OVRInput.Controller leftController;
     public OVRInput.Controller rightController;
-    [Range(0, 10)] public float translationGain = 0.5f;
     public GameObject hmd;
-    [SerializeField] private float leftTriggerValue;    
-    [SerializeField] private float rightTriggerValue;
-    [SerializeField] private Vector3 startPos;
-    [SerializeField] private Vector3 offset;
-    [SerializeField] private bool isIndexTriggerDown;
+    [Tooltip("Bubble Ride technique. Added automatically at runtime if missing; add it by hand to keep Inspector tuning.")]
+    public BubbleRide bubbleRide;
 
 
     /////////////////////////////////////////////////////////
@@ -22,59 +18,17 @@ public class LocomotionTechnique : MonoBehaviour
     
     void Start()
     {
-        
+        if (bubbleRide == null) bubbleRide = GetComponent<BubbleRide>();
+        if (bubbleRide == null) bubbleRide = gameObject.AddComponent<BubbleRide>();
+        bubbleRide.Initialize(this);
     }
 
     void Update()
     {
         ////////////////////////////////////////////////////////////////////////////////////////////////////
         // Please implement your LOCOMOTION TECHNIQUE in this script :D.
-        leftTriggerValue = OVRInput.Get(OVRInput.Axis1D.PrimaryIndexTrigger, leftController); 
-        rightTriggerValue = OVRInput.Get(OVRInput.Axis1D.PrimaryIndexTrigger, rightController); 
-
-        if (leftTriggerValue > 0.95f && rightTriggerValue > 0.95f)
-        {
-            if (!isIndexTriggerDown)
-            {
-                isIndexTriggerDown = true;
-                startPos = (OVRInput.GetLocalControllerPosition(leftController) + OVRInput.GetLocalControllerPosition(rightController)) / 2;
-            }
-            offset = hmd.transform.forward.normalized *
-                    (OVRInput.GetLocalControllerPosition(leftController) - startPos +
-                    (OVRInput.GetLocalControllerPosition(rightController) - startPos)).magnitude;
-            Debug.DrawRay(startPos, offset, Color.red, 0.2f);
-        }
-        else if (leftTriggerValue > 0.95f && rightTriggerValue < 0.95f)
-        {
-            if (!isIndexTriggerDown)
-            {
-                isIndexTriggerDown = true;
-                startPos = OVRInput.GetLocalControllerPosition(leftController);
-            }
-            offset = hmd.transform.forward.normalized *
-                     (OVRInput.GetLocalControllerPosition(leftController) - startPos).magnitude;
-            Debug.DrawRay(startPos, offset, Color.red, 0.2f);
-        }
-        else if (leftTriggerValue < 0.95f && rightTriggerValue > 0.95f)
-        {
-            if (!isIndexTriggerDown)
-            {
-                isIndexTriggerDown = true;
-                startPos = OVRInput.GetLocalControllerPosition(rightController);
-            }
-           offset = hmd.transform.forward.normalized *
-                    (OVRInput.GetLocalControllerPosition(rightController) - startPos).magnitude;
-            Debug.DrawRay(startPos, offset, Color.red, 0.2f);
-        }
-        else
-        {
-            if (isIndexTriggerDown)
-            {
-                isIndexTriggerDown = false;
-                offset = Vector3.zero;
-            }
-        }
-        transform.position = transform.position + offset * translationGain;
+        // Bubble Ride: right trigger spawns, grip boards / pushes, A pops.
+        bubbleRide.Tick();
 
 
         ////////////////////////////////////////////////////////////////////////////////
